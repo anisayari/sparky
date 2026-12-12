@@ -169,3 +169,105 @@ def test_browser_opens_isolated_inline_and_tab_previews(tmp_path, monkeypatch):
                 browser.terminate()
                 main.shutdown()
                 preview.shutdown()
+
+
+def test_sanitized_native_import_owns_its_history_and_resources(export):
+    export["history"][0]["rag_hits"] = [{"id": 12}]
+    export["events"].append({"type": "typing", "text": "transient"})
+    restored = chat_import.restore(export)
+    assert export["history"][0]["rag_hits"] and export["events"][-1]["type"] == "typing"
+    assert "rag_hits" not in restored.history[0] and restored.events[-1] == {"type": "ignored"}
+    export["projects"]["website"]["files"]["css/theme.css"] = "changed"
+    export["artifacts"]["demo"]["versions"].clear()
+    assert restored.projects["website"]["files"]["css/theme.css"] == "body{}"
+    assert restored.artifacts["demo"]["versions"]
+
+
+def test_rejected_import_keeps_original_events_and_does_not_create_a_session(export, tmp_path):
+    export["events"].append({"type": "status", "text": "progress"})
+    export["turns"].append([999, 999])
+    with pytest.raises(ValueError):
+        chat_import.restore(export)
+    assert export["events"][-1]["type"] == "status"
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("content", [0, False, {}, [42], [{"text": False}]])
+def test_bad_text_is_not_silently_imported_as_empty_content(export, tmp_path, content):
+    with pytest.raises(ValueError):
+        chat_import.restore([{"role": "user", "content": content}])
+    assert not list(tmp_path.iterdir())
+
+
+def test_title_skips_blank_messages_and_preserves_multilingual_text_blocks(export):
+    session = chat_import.restore({"title": "   ", "messages": [
+        {"role": "user", "content": "   \n "},
+        {"role": "assistant", "content": None},
+        {"role": "user", "content": [
+            {"text": "Bonjour"}, {"type": "image_url", "image_url": {"url": "https://example.invalid"}},
+            "世界", {"text": "!"}]},
+    ]})
+    assert session.meta["title"] == "Importé : Bonjour 世界 !"
+    assert session.turns == [(0, 0), (2, 2)]
+    assert session.events[2]["text"] == "Bonjour 世界 !"
+    assert harness.Session.load(session.id).history == session.history
+
+
+def test_listing_skips_damaged_entries_and_keeps_legacy_titles(export, tmp_path):
+    valid = chat_import.restore(export)
+    for i, bad in enumerate(([], {"events": [None]}, {"events": 1}, {"title": 22}, {"events": None})):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        (folder / "session.json").write_text(json.dumps(bad))
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "session.json").write_text(json.dumps({"events": [{"type": "user", "images": [1]}],
+                                                  "config": [], "meta": "missing"}))
+    assert {row["id"]: row["title"] for row in harness.Session.list_all()} == {
+        valid.id: "Saved chat", "old": "Images"}
+
+
+def test_storage_failure_leaves_existing_chat_intact(export, tmp_path, monkeypatch):
+    prior = chat_import.restore(export)
+
+    def failed(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(harness.Session, "save", failed)
+    with pytest.raises(OSError):
+        chat_import.restore(export)
+    assert list(tmp_path.iterdir()) == [Path(prior.dir)]
+    assert harness.Session.load(prior.id).events == prior.events
+
+
+@pytest.mark.parametrize(("size", "scaled"), [((4096, 1), (64, 1)), ((1, 4096), (1, 64))])
+def test_extreme_aspect_ratio_previews_always_keep_one_pixel(export, size, scaled):
+    restored = chat_import.restore(export)
+    iid = restored.add_image(Image.new("RGB", size), "user")
+    jpeg = base64.b64decode(restored.data_url(iid, 64).split(",", 1)[1])
+    with Image.open(io.BytesIO(jpeg)) as image:
+        assert image.size == scaled
+
+
+def test_import_retries_an_existing_session_directory(export, tmp_path, monkeypatch):
+    prior = chat_import.restore(export)
+    prior_file = Path(prior.dir) / "session.json"
+    original = prior_file.read_bytes()
+    # Make the next attempt collide once, regardless of the wall-clock second.
+    monkeypatch.setattr(harness.time, "strftime", lambda *args: prior.id[:-5])
+    suffix = "0001" if prior.id[-4:] != "0001" else "0002"
+    ids = iter([prior.id[-4:], suffix])
+    monkeypatch.setattr(harness.uuid, "uuid4", lambda: SimpleNamespace(hex=next(ids)))
+    export["meta"]["title"] = "Second"
+    restored = chat_import.restore(export)
+    assert restored.id != prior.id
+    assert prior_file.read_bytes() == original
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_empty_title_and_oversize_first_message_do_not_break_listing(export):
+    empty = chat_import.restore([{"role": "user", "content": "   \n\t"}])
+    long = chat_import.restore([{"role": "user", "content": "A" * 100 + "\nIgnored"}])
+    assert empty.title() == "Nouvelle conversation"
+    assert long.title() == "A" * 60
+    assert {s["id"] for s in harness.Session.list_all()} == {empty.id, long.id}

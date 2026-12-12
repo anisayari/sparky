@@ -1,5 +1,6 @@
 """Read conversation exports as portable content. Permissions always come from the new local session."""
 import base64
+import copy
 import io
 import json
 import math
@@ -7,7 +8,6 @@ import os
 import re
 import struct
 import time
-import uuid
 from pathlib import PureWindowsPath
 
 from PIL import Image
@@ -108,6 +108,15 @@ def checked_events(events, artifacts):
 
 
 def native(d):
+    # Sanitizing history and transient events must not mutate a caller's
+    # export, even when a later validation fails. The image payload is read-only.
+    d = dict(d)
+    try:
+        for key in ("history", "events", "artifacts", "projects"):
+            if key in d:
+                d[key] = copy.deepcopy(d[key])
+    except RecursionError as exc:
+        raise ValueError("conversation trop imbriquée") from exc
     artifacts = typed(d.get("artifacts", {}), dict)
     for aid, a in artifacts.items():
         project_id(aid)
@@ -181,9 +190,19 @@ def messages(d):
         role = typed(m, dict).get("role")
         if role not in ("user", "assistant"):
             continue
-        text = m.get("content") or ""
+        text = m.get("content")
+        if text is None:
+            text = ""
         if isinstance(text, list):
-            text = " ".join(typed(part.get("text", ""), str) for part in text if isinstance(part, dict))
+            # Keep text blocks only. Never fetch image URLs or turn unsupported
+            # objects into text, and keep the original message boundaries.
+            parts = []
+            for part in text:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif "text" in typed(part, dict):
+                    parts.append(typed(part["text"], str))
+            text = " ".join(parts)
         typed(text, str)
         if role == "user":
             turns.append((len(history), len(events)))
@@ -192,23 +211,15 @@ def messages(d):
             history.append({"role": role, "text": json.dumps({"action": "reply", "args": {"text": text}}, ensure_ascii=False)})
         events.append({"type": "user" if role == "user" else "reply", "text": text, "ts": time.time()})
     require(events)
-    title = typed(d.get("title") or "", str)[:60]
+    title = typed(d["title"], str).strip()[:60] if d.get("title") is not None else ""
     return dict(history=history, events=events, turns=turns, meta={"title": title, "folder": None, "pinned": False}), {}
 
 
 def restore(data):
     d = {"messages": data} if isinstance(data, list) else typed(data, dict)
     fields, imgs = native(d) if d.get("format") == "sparky-chat" else messages(d)
-    # Reserve a fresh directory atomically so a failed import cannot overwrite or remove an existing conversation.
-    os.makedirs(harness.DATA, exist_ok=True)
-    while True:
-        sid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
-        try:
-            os.mkdir(os.path.join(harness.DATA, sid))
-            break
-        except FileExistsError:
-            continue
-    s = harness.Session(sid)
+    # Session() atomically reserves its own fresh directory, retrying ID collisions.
+    s = harness.Session()
     try:
         for k, value in fields.items():
             setattr(s, k, value)

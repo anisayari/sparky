@@ -575,11 +575,22 @@ class Session:
         self._legacy_images = {}
 
     # -- persistence
+    @staticmethod
+    def _event_title(events):
+        for event in events:
+            if not isinstance(event, dict) or event.get("type") != "user":
+                continue
+            text = event.get("text")
+            if isinstance(text, str):
+                prefix = text.strip()[:60]
+                if prefix:
+                    return prefix.splitlines()[0]
+            if event.get("images"):
+                return "Images"
+        return None
+
     def title(self):
-        for e in self.events:
-            if e.get("type") == "user":
-                return (e.get("text") or "Images").strip().splitlines()[0][:60] if e.get("text") else "Images"
-        return "Nouvelle conversation"
+        return self._event_title(self.events) or "Nouvelle conversation"
 
     def save(self):
         if self.ephemeral:
@@ -601,19 +612,31 @@ class Session:
     def list_all():
         out = []
         for d in os.listdir(DATA) if os.path.isdir(DATA) else []:
-            p = os.path.join(DATA, d, "session.json")
-            if os.path.exists(p):
-                try:
-                    st = json.load(open(p, encoding="utf-8"))
-                except ValueError:
-                    continue
-                title = st.get("title") or next((e.get("text") or "Images" for e in st.get("events", [])
-                                                 if e.get("type") == "user"), None)
-                if title:
-                    meta = st.get("meta") or {}
-                    out.append({"id": d, "title": title, "updated": os.path.getmtime(p), "pinned": bool(meta.get("pinned")),
-                                "folder": meta.get("folder"), "assistant": (st.get("config") or {}).get("assistant")})
-        return sorted(out, key=lambda s: -s["updated"])
+            folder = os.path.join(DATA, d)
+            path = os.path.join(folder, "session.json")
+            if os.path.islink(folder) or os.path.islink(path) or not os.path.isfile(path):
+                continue
+            try:
+                # The conversation can disappear during refresh. Read metadata
+                # from the same open version as the modification time.
+                with open(path, encoding="utf-8") as file:
+                    st = json.load(file)
+                    updated = os.fstat(file.fileno()).st_mtime
+            except (OSError, ValueError, RecursionError):
+                continue
+            if not isinstance(st, dict):
+                continue
+            title = st.get("title")
+            if not isinstance(title, str) or not title.strip():
+                events = st.get("events")
+                title = Session._event_title(events) if isinstance(events, list) else None
+            if not title:
+                continue
+            meta = st["meta"] if isinstance(st.get("meta"), dict) else {}
+            cfg = st["config"] if isinstance(st.get("config"), dict) else {}
+            out.append({"id": d, "title": title, "updated": updated, "pinned": bool(meta.get("pinned")),
+                        "folder": meta.get("folder"), "assistant": cfg.get("assistant")})
+        return sorted(out, key=lambda s: (-s["updated"], s["id"]))
 
     def delete(self):
         import shutil
@@ -669,11 +692,15 @@ class Session:
         return self.n
 
     def data_url(self, iid, side=896):
+        if type(side) is not int or side <= 0:
+            raise ValueError("Taille de prévisualisation invalide.")
         key = (iid, side)
         if key not in self._durls:
-            im = Image.open(self.images[iid]["path"]).convert("RGB")
+            with Image.open(self.images[iid]["path"]) as source:
+                im = source.convert("RGB")
             s = side / max(im.size)  # also upscales small images (locate precision)
-            im = im.resize((round(im.width * s), round(im.height * s)), Image.LANCZOS)
+            size = tuple(max(1, round(dimension * s)) for dimension in im.size)
+            im = im.resize(size, Image.LANCZOS)
             b = io.BytesIO()
             im.save(b, "JPEG", quality=88)
             self._durls[key] = "data:image/jpeg;base64," + base64.b64encode(b.getvalue()).decode()
