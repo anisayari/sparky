@@ -6,7 +6,7 @@ Generated projects are served on the next port (preview origin): they cannot rea
 """
 import argparse, base64, io, json, os, re, shutil, subprocess, sys, threading, time, urllib.request
 import http.server, secrets, socket, socketserver
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import psutil
 from PIL import Image
@@ -460,6 +460,16 @@ def update_settings(new):
 
 
 # ---------------------------------------------------------------- HTTP API
+def conversation_attachment(title, suffix):
+    """Keep the HTTP header ASCII while preserving multilingual names for RFC 6266 clients."""
+    stem = re.sub(r"[^\w-]+", "_", title)[:50] or "conversation"
+    fallback = stem if stem.isascii() else "conversation"
+    value = f'attachment; filename="{fallback}{suffix}"'
+    if not stem.isascii():
+        value += "; filename*=UTF-8''" + quote(stem + suffix, safe="")
+    return "Content-Disposition", value
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     preview = False
@@ -688,7 +698,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not s:
             return self.send(404, {"error": "conversation inconnue"})
         title = s.meta.get("title") or s.title()
-        name = re.sub(r"[^\w-]+", "_", title)[:50] or "conversation"
         if q.get("fmt") == "md":
             lines = [f"# {title}\n"]
             for e in s.events:
@@ -699,7 +708,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif e.get("type") == "image":
                     lines.append(f"![image {e['id']}](image-{e['id']}.png)\n")
             return self.send(200, "\n".join(lines).encode(), "text/markdown; charset=utf-8",
-                             [("Content-Disposition", f'attachment; filename="{name}.md"')])
+                             [conversation_attachment(title, ".md")])
         imgs = {}
         for i, v in s.images.items():
             try:
@@ -723,7 +732,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         st |= {"format": "sparky-chat", "version": 1, "purpose": "local-backup" if private_copy else "share", "title": title,
                "images": {i: {k: v for k, v in s.images[i].items() if k != "path"} | {"png": b} for i, b in imgs.items()}}
         self.send(200, json.dumps(st, ensure_ascii=False).encode(), "application/json",
-                  [("Content-Disposition", f'attachment; filename="{name}{"-local" if private_copy else ""}.json"')])
+                  [conversation_attachment(title, "-local.json" if private_copy else ".json")])
 
     def workspace_get(self, path):
         d = workspace.get()

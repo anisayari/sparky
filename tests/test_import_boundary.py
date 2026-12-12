@@ -1,5 +1,6 @@
 """Portable conversation data and isolated single-file previews."""
 import base64
+import http.client
 import http.server
 import io
 import json
@@ -9,7 +10,7 @@ import subprocess
 import threading
 from email.message import Message
 from types import SimpleNamespace
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 
 import pytest
 from PIL import Image
@@ -211,6 +212,40 @@ def test_title_skips_blank_messages_and_preserves_multilingual_text_blocks(expor
     assert session.turns == [(0, 0), (2, 2)]
     assert session.events[2]["text"] == "Bonjour 世界 !"
     assert harness.Session.load(session.id).history == session.history
+
+
+def test_ascii_download_keeps_the_existing_filename():
+    import server
+    header = server.conversation_attachment("My chat / 2026", "-local.json")
+    assert header == ("Content-Disposition", 'attachment; filename="My_chat_2026-local.json"')
+
+
+@pytest.mark.parametrize(("fmt", "suffix"), [("json", ".json"), ("backup", "-local.json"), ("md", ".md")])
+def test_multilingual_import_can_be_downloaded_again(export, monkeypatch, fmt, suffix):
+    import server
+    session = chat_import.restore([{"role": "user", "content": ["Bonjour", {"text": "世界"}, "مرحبا"]}])
+    monkeypatch.setitem(server.sessions, session.id, session)
+    # Exercise the actual HTTP header encoder without opening a listening socket.
+    request = server.Handler.__new__(server.Handler)
+    request.path = "/api/export?" + urlencode({"id": session.id, "fmt": fmt})
+    request.command, request.request_version = "GET", "HTTP/1.1"
+    request.requestline = f"GET {request.path} HTTP/1.1"
+    request.close_connection = True
+    request.wfile = io.BytesIO()
+    request.export(request.path)
+    request.wfile.seek(0)
+    assert request.wfile.readline().startswith(b"HTTP/1.1 200 ")
+    headers = http.client.parse_headers(request.wfile)
+    disposition = headers["Content-Disposition"]
+    fallback, encoded = disposition.split("; filename*=UTF-8''")
+    assert disposition.isascii() and fallback == f'attachment; filename="conversation{suffix}"'
+    assert unquote(encoded) == "Importé_Bonjour_世界_مرحبا" + suffix
+    body = request.wfile.read()
+    assert len(body) == int(headers["Content-Length"])
+    assert "Bonjour 世界 مرحبا" in body.decode()
+    if fmt != "md":
+        restored = chat_import.restore(json.loads(body))
+        assert restored.history == session.history and restored.id != session.id
 
 
 def test_listing_skips_damaged_entries_and_keeps_legacy_titles(export, tmp_path):
