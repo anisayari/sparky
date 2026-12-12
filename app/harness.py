@@ -578,7 +578,7 @@ class Session:
     @staticmethod
     def _event_title(events):
         for event in events:
-            if not isinstance(event, dict) or event.get("type") != "user":
+            if not isinstance(event, dict) or event.get("hidden") or event.get("type") != "user":
                 continue
             text = event.get("text")
             if isinstance(text, str):
@@ -609,7 +609,38 @@ class Session:
             config.write_json(os.path.join(self.dir, "session.json"), st)
 
     @staticmethod
-    def list_all():
+    def _search_snippet(query, title, events):
+        if query in title.casefold():
+            return title
+        if not isinstance(events, list):
+            return None
+        for event in events:
+            if not isinstance(event, dict) or event.get("hidden") or event.get("type") not in ("user", "reply"):
+                continue
+            text = event.get("text")
+            if not isinstance(text, str):
+                continue
+            folded = text.casefold()
+            index = folded.find(query)
+            if index < 0:
+                continue
+            if len(folded) != len(text):
+                # Case folding can expand a single character (e.g. ß → ss).
+                offset = 0
+                for position, char in enumerate(text):
+                    offset += len(char.casefold())
+                    if offset > index:
+                        index = position
+                        break
+            return ("…" if index > 40 else "") + text[max(0, index - 40):index + 80].replace("\n", " ")
+        return None
+
+    @staticmethod
+    def list_all(query=None):
+        if query is not None:
+            query = query.strip().casefold()
+            if not query:
+                return []
         out = []
         for d in os.listdir(DATA) if os.path.isdir(DATA) else []:
             folder = os.path.join(DATA, d)
@@ -634,9 +665,16 @@ class Session:
                 continue
             meta = st["meta"] if isinstance(st.get("meta"), dict) else {}
             cfg = st["config"] if isinstance(st.get("config"), dict) else {}
-            out.append({"id": d, "title": title, "updated": updated, "pinned": bool(meta.get("pinned")),
-                        "folder": meta.get("folder"), "assistant": cfg.get("assistant")})
-        return sorted(out, key=lambda s: (-s["updated"], s["id"]))
+            row = {"id": d, "title": title, "updated": updated, "pinned": bool(meta.get("pinned")),
+                   "folder": meta.get("folder"), "assistant": cfg.get("assistant")}
+            if query is not None:
+                snippet = Session._search_snippet(query, title, st.get("events"))
+                if snippet is None:
+                    continue
+                row["snippet"] = snippet
+            out.append(row)
+        out.sort(key=lambda s: (-s["updated"], s["id"]))
+        return out
 
     def delete(self):
         import shutil

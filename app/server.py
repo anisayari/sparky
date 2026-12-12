@@ -671,34 +671,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "syscheck": syscheck.current(), "onboarded": bool(harness.SETTINGS.get("onboarded"))})
 
     def search_chats(self, path):  # full-text search in every conversation
-        q = (self.query().get("q") or "").strip().lower()
-        out = []
-        for row in harness.Session.list_all() if q else []:
-            try:
-                st = json.load(open(os.path.join(harness.DATA, row["id"], "session.json"), encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            hit = row["title"] if q in row["title"].lower() else None
-            for e in st.get("events", []):
-                if hit:
-                    break
-                t = e.get("text") or ""
-                if e.get("type") in ("user", "reply") and q in t.lower():
-                    i = t.lower().index(q)
-                    hit = ("…" if i > 40 else "") + t[max(0, i - 40):i + 80].replace("\n", " ")
-            if hit:
-                out.append(row | {"snippet": hit})
-            if len(out) >= 40:
-                break
-        self.send(200, out)
+        self.send(200, harness.Session.list_all(self.query().get("q") or "")[:40])
 
     def export(self, path):  # one conversation as JSON (with its images) or Markdown
         q = self.query()
         s = get_session(q.get("id"))
         if not s:
             return self.send(404, {"error": "conversation inconnue"})
+        if not s.lock.acquire(blocking=False):
+            return self.send(409, {"error": "Attends la fin de la réponse avant d’exporter."})
+        try:
+            with s._storage_lock:
+                result = (404, {"error": "conversation inconnue"}) if s._deleted else Handler._export_bytes(s, q.get("fmt"))
+        finally:
+            s.lock.release()
+        # A slow download must not block sending a message or closing the session.
+        return self.send(*result)
+
+    @staticmethod
+    def _export_bytes(s, fmt):
         title = s.meta.get("title") or s.title()
-        if q.get("fmt") == "md":
+        if fmt == "md":
             lines = [f"# {title}\n"]
             for e in s.events:
                 if e.get("type") == "user" and not e.get("hidden"):
@@ -707,15 +700,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     lines.append(f"**Sparky** :\n\n{e['text']}\n")
                 elif e.get("type") == "image":
                     lines.append(f"![image {e['id']}](image-{e['id']}.png)\n")
-            return self.send(200, "\n".join(lines).encode(), "text/markdown; charset=utf-8",
-                             [conversation_attachment(title, ".md")])
+            return 200, "\n".join(lines).encode(), "text/markdown; charset=utf-8", [conversation_attachment(title, ".md")]
+        import chat_import
         imgs = {}
         for i, v in s.images.items():
             try:
-                imgs[i] = base64.b64encode(open(v["path"], "rb").read()).decode()
-            except OSError:
-                pass
-        private_copy = q.get("fmt") == "backup"
+                with open(os.fspath(v["path"]), "rb") as file:
+                    raw = file.read()
+                chat_import.verify_png(raw)
+            except (OSError, KeyError, TypeError, ValueError):
+                return 409, {"error": "Une image manque ou est illisible. Restaure le fichier ou exporte le texte en Markdown."}
+            imgs[i] = {k: value for k, value in v.items() if k != "path"} | {"png": base64.b64encode(raw).decode()}
+        private_copy = fmt == "backup"
         st = {k: getattr(s, k) for k in ("n", "lang", "artifacts", "projects", "meta", "turns")}
         st["history"] = []
         # Keep one event per original event: turn boundaries are indexes into this list.
@@ -729,10 +725,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if private_copy and message.get("rag_hits"):
                     portable["rag_hits"] = rag.live_hits(message["rag_hits"], s.doc_ids())
             st["history"].append(portable)
-        st |= {"format": "sparky-chat", "version": 1, "purpose": "local-backup" if private_copy else "share", "title": title,
-               "images": {i: {k: v for k, v in s.images[i].items() if k != "path"} | {"png": b} for i, b in imgs.items()}}
-        self.send(200, json.dumps(st, ensure_ascii=False).encode(), "application/json",
-                  [conversation_attachment(title, "-local.json" if private_copy else ".json")])
+        st |= {"format": "sparky-chat", "version": 1, "purpose": "local-backup" if private_copy else "share",
+               "title": title, "images": imgs}
+        header = conversation_attachment(title, "-local.json" if private_copy else ".json")
+        return 200, json.dumps(st, ensure_ascii=False).encode(), "application/json", [header]
 
     def workspace_get(self, path):
         d = workspace.get()
@@ -844,12 +840,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         s = get_session(b.get("id"))
         if not s:
             return self.send(404, {"error": "conversation inconnue"})
-        for k in ("title", "folder"):
-            if k in b:
-                s.meta[k] = (str(b[k]).strip()[:80] or None) if b[k] is not None else None
-        if "pinned" in b:
-            s.meta["pinned"] = bool(b["pinned"])
-        s.save()
+        with s._storage_lock:
+            for k in ("title", "folder"):
+                if k in b:
+                    s.meta[k] = (str(b[k]).strip()[:80] or None) if b[k] is not None else None
+            if "pinned" in b:
+                s.meta["pinned"] = bool(b["pinned"])
+            s.save()
         self.send(200, {"ok": True})
 
     def chat_config(self, path):  # assistant, own instructions, knowledge, web access of one conversation

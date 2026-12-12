@@ -933,6 +933,10 @@ const EN={
  'Sauvegarder ce fil avec ses sources…':'Back up this chat with its sources…',
  'Cette sauvegarde locale contient les passages cités et peut révéler le contenu de vos documents. La restauration redemande les autorisations. Continuer ?':'This local backup includes cited passages and can disclose your documents. Restoring it asks for permissions again. Continue?',
  'Impossible d’ouvrir la conversation':'Could not open the conversation',
+ 'Impossible de charger les conversations. Réessayer':'Could not load chats. Try again',
+ 'Impossible de télécharger la conversation. Réessaie.':'Could not download the chat. Please try again.',
+ 'Attends la fin de la réponse avant d’exporter.':'Wait for the reply to finish before exporting.',
+ 'Une image manque ou est illisible. Restaure le fichier ou exporte le texte en Markdown.':'An image is missing or unreadable. Restore the file or export the text as Markdown.',
  'Modifier le dossier':'Change folder','Synchroniser un dossier':'Sync a folder','Synchronisation en attente':'Sync pending',
  'Chemin complet du dossier local à synchroniser. Les fichiers ajoutés ou modifiés seront indexés. Videz le chemin pour retirer les documents synchronisés.':'Full path of the local folder to sync. Added or changed files will be indexed. Clear the path to remove synced documents.',
  'Déplacer dans un dossier…':'Move to a folder…','Exporter (JSON)':'Export (JSON)','Exporter (Markdown)':'Export (Markdown)',
@@ -2134,10 +2138,25 @@ ta.addEventListener('keydown',e=>{if(!SL.on)return;
 
 // ---------- sidebar: search, pinned, folders, menu (rename, pin, folder, export, delete), import
 let FOLD={};try{FOLD=JSON.parse(localStorage.getItem('sparky.fold')||'{}')}catch{}
-loadList=async function(){const q=$('cq')?.value.trim();const box=$('list');
-  if(q){const l=await(await fetch('/api/search?q='+encodeURIComponent(q))).json();box.innerHTML='';
+let listRequest=0;
+loadList=async function(){
+  const request=++listRequest,q=$('cq').value.trim(),box=$('list');
+  const current=()=>request===listRequest&&q===$('cq').value.trim();
+  let l;
+  try{
+    const response=await fetch(q?'/api/search?q='+encodeURIComponent(q):'/api/sessions');
+    if(!response.ok)throw new Error();
+    l=await response.json();
+    if(!Array.isArray(l))throw new Error();
+  }catch{
+    if(!current())return;
+    const retry=el('button','h',tr('Impossible de charger les conversations. Réessayer'));
+    retry.onclick=loadList;box.replaceChildren(retry);return;
+  }
+  if(!current())return;
+  box.innerHTML='';
+  if(q){
     box.append(el('div','h',l.length?tr('Résultats'):tr('Aucun résultat')));l.forEach(s=>box.append(cvRow(s,s.snippet)));return}
-  const l=await(await fetch('/api/sessions')).json();box.innerHTML='';
   const pinned=l.filter(s=>s.pinned),folders=[...new Set(l.filter(s=>s.folder&&!s.pinned).map(s=>s.folder))].sort(),rest=l.filter(s=>!s.pinned&&!s.folder);
   const group=(title,items,key,icon)=>{if(!items.length)return;const h=el(key?'button':'div','h'+(key?' fold':''),(icon||'')+esc(title)+(key?' <span style="margin-left:auto">'+(FOLD[key]?'▸':'▾')+'</span>':''));
     box.append(h);if(key){h.dataset.folder=key;h.setAttribute('aria-expanded',String(!FOLD[key]));h.onclick=async()=>{FOLD[key]=!FOLD[key];try{localStorage.setItem('sparky.fold',JSON.stringify(FOLD))}catch{}await loadList();[...box.querySelectorAll('[data-folder]')].find(b=>b.dataset.folder===key)?.focus()}}
@@ -2148,16 +2167,31 @@ function cvRow(s,snip){const d=el('div','cv'+(s.id===SID?' on':''));const t=el('
   if(s.pinned)t.firstChild.style.float='left';d.append(t);
   const x=el('button','',ICS.dots);x.title='Options';x.onclick=ev=>{ev.stopPropagation();cvMenu(x,s)};d.append(x);
   t.onclick=()=>{open_(s.id);if(matchMedia('(max-width:760px)').matches)setSide(false)};return d}
+async function downloadChat(id,fmt){
+  try{
+    const response=await fetch('/api/export?'+new URLSearchParams({id,fmt}));
+    if(response.status===409)return alert(tr((await response.json()).error));
+    if(!response.ok)throw new Error();
+    const header=response.headers.get('Content-Disposition')||'';
+    const encoded=header.match(/filename\*=UTF-8''([^;]+)/i);
+    const name=encoded?decodeURIComponent(encoded[1]):header.match(/filename="([^"]+)"/i)?.[1];
+    const link=document.createElement('a');
+    link.download=name||('conversation'+(fmt==='md'?'.md':fmt==='backup'?'-local.json':'.json'));
+    link.href=URL.createObjectURL(await response.blob());
+    document.body.append(link);
+    try{link.click()}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),30000)}
+  }catch{alert(tr('Impossible de télécharger la conversation. Réessaie.'))}
+}
 function cvMenu(b,s){menuAt(b,m=>{
   mItem(m,esc(tr('Renommer')),async()=>{const t=prompt(tr('Nouveau nom :'),s.title);if(t!=null&&t.trim()){await post('/api/meta',{id:s.id,title:t.trim()});loadList()}});
   mItem(m,esc(tr(s.pinned?'Désépingler':'Épingler')),async()=>{await post('/api/meta',{id:s.id,pinned:!s.pinned});loadList()});
   mItem(m,esc(tr('Déplacer dans un dossier…')),async()=>{const f=prompt(tr('Nom du dossier (vide pour le retirer) :'),s.folder||'');if(f!=null){await post('/api/meta',{id:s.id,folder:f.trim()||null});loadList()}});
   m.append(el('hr'));
-  mItem(m,esc(tr('Partager une copie JSON (sources internes retirées)')),()=>location.href='/api/export?id='+encodeURIComponent(s.id));
+  mItem(m,esc(tr('Partager une copie JSON (sources internes retirées)')),()=>downloadChat(s.id,'json'));
   mItem(m,esc(tr('Sauvegarder ce fil avec ses sources…')),()=>{
     if(confirm(tr('Cette sauvegarde locale contient les passages cités et peut révéler le contenu de vos documents. La restauration redemande les autorisations. Continuer ?')))
-      location.href='/api/export?fmt=backup&id='+encodeURIComponent(s.id)});
-  mItem(m,esc(tr('Exporter (Markdown)')),()=>location.href='/api/export?fmt=md&id='+encodeURIComponent(s.id));
+      downloadChat(s.id,'backup')});
+  mItem(m,esc(tr('Exporter (Markdown)')),()=>downloadChat(s.id,'md'));
   m.append(el('hr'));
   mItem(m,esc(tr('Supprimer')),async()=>{if(!confirm('Supprimer « '+s.title+' » ?\nSes images seront effacées.'))return;
     const r=await post('/api/delete',{id:s.id});if(!r.ok)return alert((await r.json()).error||r.statusText);if(s.id===SID)blank(false);else loadList()},'bad')})}

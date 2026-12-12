@@ -107,6 +107,16 @@ def checked_events(events, artifacts):
     return events
 
 
+def verify_png(raw):
+    """Keep JSON exports and imports on the same image format and size limit."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            require(img.format == "PNG" and img.width * img.height <= 64_000_000)
+            img.verify()
+    except (OSError, SyntaxError, struct.error, Image.DecompressionBombError) as exc:
+        raise ValueError("image invalide") from exc
+
+
 def native(d):
     # Sanitizing history and transient events must not mutate a caller's
     # export, even when a later validation fails. The image payload is read-only.
@@ -164,12 +174,7 @@ def native(d):
         iid = integer(int(key), 1)
         require(typed(item, dict).get("kind") in ("user", "ref", "gen"))
         raw = base64.b64decode(typed(item.get("png"), str), validate=True)
-        try:
-            with Image.open(io.BytesIO(raw)) as img:
-                require(img.format == "PNG" and img.width * img.height <= 64_000_000)
-                img.verify()
-        except (OSError, SyntaxError, struct.error, Image.DecompressionBombError) as exc:
-            raise ValueError("image importée invalide") from exc
+        verify_png(raw)
         desc = typed(item.get("desc", ""), str)
         parent = item.get("parent")
         imgs[iid] = ({"kind": item["kind"], "desc": desc, "parent": integer(parent, 1) if parent is not None else None}, raw)
