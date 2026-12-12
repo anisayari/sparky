@@ -107,8 +107,43 @@ def checked_events(events, artifacts):
     return events
 
 
+def verify_image_links(history, events, projects, images):
+    """Check references on both sides of the portable archive boundary."""
+    def reference(iid):
+        require(integer(iid, 1) in images)
+
+    def message(item):
+        for iid in typed(item.get("images", []), list):
+            reference(iid)
+        if item.get("maskFor") is not None:
+            reference(item["maskFor"])
+
+    for entry in typed(history, list):
+        message(typed(entry, dict))
+    for event in typed(events, list):
+        kind = typed(event, dict).get("type")
+        if kind == "user":
+            message(event)
+        elif kind == "image":
+            reference(event.get("id"))
+            for iid in typed(event.get("refs", []), list):
+                reference(iid)
+        elif kind == "project" and "asset" in event:
+            reference(event["asset"])
+        elif kind == "cresult" and event.get("image") is not None:
+            reference(event["image"])
+    for project in typed(projects, dict).values():
+        for iid in typed(typed(project, dict).get("assets", {}), dict).values():
+            reference(iid)
+    for image in typed(images, dict).values():
+        if typed(image, dict).get("parent") is not None:
+            reference(image["parent"])
+
+
 def verify_png(raw):
     """Keep JSON exports and imports on the same image format and size limit."""
+    # Pillow stops verification at the IEND header, before the final checksum.
+    require(raw.endswith(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"))
     try:
         with Image.open(io.BytesIO(raw)) as img:
             require(img.format == "PNG" and img.width * img.height <= 64_000_000)
@@ -118,6 +153,9 @@ def verify_png(raw):
 
 
 def native(d):
+    # Older exports omit the version. An unknown layout must not silently
+    # become a new, empty conversation through the default history fields.
+    require(integer(d.get("version", 1)) == 1)
     # Sanitizing history and transient events must not mutate a caller's
     # export, even when a later validation fails. The image payload is read-only.
     d = dict(d)
@@ -178,6 +216,7 @@ def native(d):
         desc = typed(item.get("desc", ""), str)
         parent = item.get("parent")
         imgs[iid] = ({"kind": item["kind"], "desc": desc, "parent": integer(parent, 1) if parent is not None else None}, raw)
+    verify_image_links(history, events, projects, {iid: info for iid, (info, _) in imgs.items()})
     meta = typed(d.get("meta", {}), dict)
     for key in ("title", "folder"):
         if meta.get(key) is not None:
@@ -236,6 +275,6 @@ def restore(data):
         s.meta["title"] = s.meta.get("title") or ("Importé : " + s.title())
         s.save()
         return s
-    except Exception:
+    except BaseException:
         s.delete()
         raise

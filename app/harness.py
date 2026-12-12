@@ -694,7 +694,8 @@ class Session:
         s = cls(sid)
         p = os.path.join(s.dir, "session.json")
         if os.path.exists(p):
-            st = json.load(open(p, encoding="utf-8"))
+            with open(p, encoding="utf-8") as file:
+                st = json.load(file)
             s.images = {int(k): v for k, v in st["images"].items()}
             s.masks = {int(k): v for k, v in st["masks"].items()}
             s.history, s.events, s.n = st["history"], st["events"], st["n"]

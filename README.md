@@ -92,6 +92,14 @@ everything runs on your own PC. Nothing is sent to the internet unless you turn 
 | 🤖 **Sparky Bot (beta)** | companion with long-term, editable memory · style profile · journal · relationship level |
 | 🚀 **Install & updates** | step-by-step installer · system scan with recommended models · one-click updates |
 
+### Back up a conversation
+
+Wait for the current reply to finish. A shared JSON copy removes internal document source entries. A local backup can contain quoted document passages, so keep it private. Import creates a new chat and requires fresh permissions. Sparky reads version 1 and earlier unversioned exports. It rejects unknown versions to avoid silently dropping content.
+
+The file contains the current conversation. Alternate replies, local painting masks and permissions stay on this computer. If you have an unsent message or start working in another chat while importing, open the new chat from the list when you are ready.
+
+If an image reference is missing or a PNG is damaged, JSON export stops. Restore the missing image from a trusted copy and retry, or use Markdown to recover the text. Markdown image links need the corresponding files separately. Keep the original chat until you have verified the imported copy.
+
 ## 📸 Screenshots
 
 | | |

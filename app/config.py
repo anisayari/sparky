@@ -5,6 +5,8 @@ at the project root can point to an existing installation, for example:
   {"comfy_dir": "D:\\ComfyUI", "llama_server": "D:\\llama\\llama-server.exe", "llm_dir": "D:\\models"}
 """
 import json, os, threading
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 APP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(APP)
@@ -51,10 +53,16 @@ def read_json(path, default=None):
 
 def write_json(path, obj):
     """Atomic write: the file is either the old or the new version, never half written (threads write it)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
     with _io_lock:
-        data = json.dumps(obj, indent=1, ensure_ascii=False)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(data)
-        os.replace(tmp, path)
+        pending = None
+        try:
+            with NamedTemporaryFile("w", dir=directory, encoding="utf-8", suffix=".tmp", delete=False) as file:
+                pending = Path(file.name)
+                json.dump(obj, file, indent=1, ensure_ascii=False)
+            os.replace(pending, path)
+            pending = None
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)

@@ -703,14 +703,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return 200, "\n".join(lines).encode(), "text/markdown; charset=utf-8", [conversation_attachment(title, ".md")]
         import chat_import
         imgs = {}
-        for i, v in s.images.items():
-            try:
+        try:
+            chat_import.verify_image_links(s.history, s.events, s.projects, s.images)
+            for i, v in s.images.items():
                 with open(os.fspath(v["path"]), "rb") as file:
                     raw = file.read()
                 chat_import.verify_png(raw)
-            except (OSError, KeyError, TypeError, ValueError):
-                return 409, {"error": "Une image manque ou est illisible. Restaure le fichier ou exporte le texte en Markdown."}
-            imgs[i] = {k: value for k, value in v.items() if k != "path"} | {"png": base64.b64encode(raw).decode()}
+                imgs[i] = {k: value for k, value in v.items() if k != "path"} | {"png": base64.b64encode(raw).decode()}
+        except (OSError, KeyError, TypeError, ValueError):
+            return 409, {"error": "Une image manque ou est illisible. Restaure le fichier ou exporte le texte en Markdown."}
         private_copy = fmt == "backup"
         st = {k: getattr(s, k) for k in ("n", "lang", "artifacts", "projects", "meta", "turns")}
         st["history"] = []
@@ -832,6 +833,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             s = chat_import.restore(b.get("data") if isinstance(b, dict) else None)
         except ValueError:
             return self.send(400, {"error": "fichier de conversation invalide"})
+        except OSError:
+            return self.send(500, {"error": "Impossible d’enregistrer la conversation. Vérifie le stockage disponible."})
         sessions[s.id] = s
         self.send(200, {"id": s.id})
 

@@ -940,7 +940,12 @@ const EN={
  'Modifier le dossier':'Change folder','Synchroniser un dossier':'Sync a folder','Synchronisation en attente':'Sync pending',
  'Chemin complet du dossier local à synchroniser. Les fichiers ajoutés ou modifiés seront indexés. Videz le chemin pour retirer les documents synchronisés.':'Full path of the local folder to sync. Added or changed files will be indexed. Clear the path to remove synced documents.',
  'Déplacer dans un dossier…':'Move to a folder…','Exporter (JSON)':'Export (JSON)','Exporter (Markdown)':'Export (Markdown)',
- 'Nouveau nom :':'New name:','Nom du dossier (vide pour le retirer) :':'Folder name (empty to remove it):','Import impossible : ':'Import failed: ',
+ 'Nouveau nom :':'New name:','Nom du dossier (vide pour le retirer) :':'Folder name (empty to remove it):',
+ 'Conversation trop volumineuse pour être importée. Conserve le fichier original.':'Chat too large to import. Keep your original file.',
+ 'Import impossible. Vérifie le format du fichier et ses images.':'Could not import the file. Check its format and images.',
+ 'Impossible d’enregistrer la conversation. Vérifie le stockage disponible.':'Could not save the chat. Check available storage.',
+ 'Import non confirmé. Vérifie la liste des conversations avant de réessayer.':'Import not confirmed. Check your chat list before trying again.',
+ 'Conversation importée. Tu peux l’ouvrir dans la liste des conversations.':'Chat imported. You can open it in your chat list.',
  'Un assistant = un rôle (instructions), des documents et l’accès web, réutilisables. Choisis-le sous la zone de message.':'An assistant = a role (instructions), documents and web access, reusable. Pick it under the message box.',
  'Discuter':'Chat','Modifier':'Edit','Supprimer cet assistant ?':'Delete this assistant?','Nouvel assistant':'New assistant','Nom':'Name',
  'Ex. : Tu es un professeur de maths patient…':'E.g.: You are a patient maths teacher…','Accès au web (recherche, lecture de liens)':'Web access (search, reading links)',
@@ -1951,15 +1956,16 @@ const CFG0=()=>({assistant:null,web:false,web_blocked:false,docs:[],excluded_doc
 let CFG=CFG0(),WS={assistants:[],prompts:[],knowledge:[],schedules:[],unread:[]};
 const _open0=open_,_blank0=blank;
 let navigation=0;
-open_=async function(id){if(busy)return;const request=++navigation;document.body.classList.add('loading-chat');upd();
+open_=async function(id,allowOpen){if(busy)return;const request=++navigation;document.body.classList.add('loading-chat');upd();
   try{if(configWrites.has(id))await flushConfig(id);
     const r=await fetch('/api/state?id='+encodeURIComponent(id));if(!r.ok)throw new Error(r.statusText);
     const s=await r.json();if(request!==navigation)return;
+    if(allowOpen&&!allowOpen())return loadList();
     SID=id;setEph(false);log.innerHTML=HELLO;T=null;resetArts();UIDX=-1;
     try{localStorage.setItem('sparky.sid',id)}catch{}
     VERS=s.versions||{};CFG=Object.assign(CFG0(),s.config||{},{reviewSnapshot:!!s.meta?.workflow_run});const nu=s.events.filter(e=>e.type==='user').length;TBASE=nu-(s.turns??nu);
     s.events.forEach(e=>onEvent(e,false));if(T){hideTyping();T=null}renderTools();down(true);loadList();ta.focus()}
-  catch(e){if(request===navigation)alert(tr('Impossible d’ouvrir la conversation')+' · '+e.message)}
+  catch{if(request===navigation){if(allowOpen)loadList();alert(tr('Impossible d’ouvrir la conversation'))}}
   finally{if(request===navigation){document.body.classList.remove('loading-chat');upd()}}};
 blank=function(eph){if(busy)return;++navigation;document.body.classList.remove('loading-chat');UIDX=-1;TBASE=0;VERS={};CFG=CFG0();_blank0(eph);renderTools()};
 
@@ -2198,9 +2204,37 @@ function cvMenu(b,s){menuAt(b,m=>{
 let cqT=0;$('cq').addEventListener('input',()=>{clearTimeout(cqT);cqT=setTimeout(loadList,250)});
 $('cq').addEventListener('keydown',e=>{if(e.key==='Escape'){$('cq').value='';loadList()}});
 $('impBtn').onclick=()=>$('impFile').click();
-$('impFile').onchange=async()=>{const f=$('impFile').files[0];$('impFile').value='';if(!f)return;
-  try{const data=JSON.parse(await f.text());const r=await(await post('/api/import',{data})).json();if(r.error)throw new Error(r.error);open_(r.id)}
-  catch(e){alert(tr('Import impossible : ')+e.message)}};
+let importRequest=0;
+$('impFile').onchange=async()=>{
+  const input=$('impFile'),f=input.files[0];input.value='';if(!f)return;
+  const request=++importRequest,view=navigation,chat=SID;
+  const drafting=()=>busy||ta.value||pend.length||pfiles.length||mask;
+  const idle=()=>!drafting()&&!document.body.classList.contains('loading-chat');
+  const startedIdle=idle();
+  const current=()=>request===importRequest&&chat===SID;
+  const invalid=()=>alert(tr('Import impossible. Vérifie le format du fichier et ses images.'));
+  let data;
+  try{data=JSON.parse(await f.text())}
+  catch{return invalid()}
+  let id;
+  try{
+    const response=await post('/api/import',{data});
+    if(response.status===400)return invalid();
+    if(response.status===413)return alert(tr('Conversation trop volumineuse pour être importée. Conserve le fichier original.'));
+    if(response.status===500)return alert(tr('Impossible d’enregistrer la conversation. Vérifie le stockage disponible.'));
+    if(!response.ok)throw new Error();
+    id=(await response.json()).id;
+    if(typeof id!=='string'||!/^\d{8}-\d{6}-[0-9a-f]{4}$/.test(id))throw new Error();
+  }catch{
+    loadList();
+    return alert(tr('Import non confirmé. Vérifie la liste des conversations avant de réessayer.'));
+  }
+  // Imported files remain available in the sidebar, even if a newer request
+  // has taken priority or the user started writing while the file was read.
+  if(current()&&view===navigation&&startedIdle&&idle())return open_(id,()=>current()&&!drafting());
+  loadList();
+  if(current()&&view===navigation)alert(tr('Conversation importée. Tu peux l’ouvrir dans la liste des conversations.'));
+};
 
 // ---------- workspace: assistants, prompts, documents, tools (MCP), scheduled tasks, API, preferences
 let WTAB='assistants',wsTimer=0;
